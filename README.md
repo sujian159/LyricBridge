@@ -4,6 +4,8 @@
 
 > **本仓库是 [sujian159](https://github.com/sujian159) 的修改版**，fork 自上游 [0ran/LyricBridge](https://github.com/0ran/LyricBridge)。
 >
+> **下载**：[Releases · v2.0.1-fix1](https://github.com/sujian159/LyricBridge/releases/tag/v2.0.1-fix1) — 单文件 exe（74.8 MB），双击即用。
+>
 > 在上游 2.0.1 基础上修了一组「很多歌搜不到歌词」的问题，均已实测：
 >
 > - **QQ 音乐**：smartbox 搜索结果直接建候选，详情接口 `GetTrackInfo` 现在需要登录（返回 `code -500003`），取不到时只影响时长/专辑精度，不再把整个源判死、也不再把请求打到恒返回 500 的旧搜索接口。
