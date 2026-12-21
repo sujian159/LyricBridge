@@ -409,22 +409,29 @@ namespace LyricBridge
             string query = Esc(string.Join(" ", new[] { title, artist, album }.Where(x => !string.IsNullOrWhiteSpace(x))));
             if (source == "lrclib")
             {
-                using var json = await Get("https://lrclib.net/api/search?track_name=" + Esc(title) + (artist.Length > 0 ? "&artist_name=" + Esc(artist) : "") + (album.Length > 0 ? "&album_name=" + Esc(album) : ""), token);
-                foreach (var e in json.RootElement.EnumerateArray().Take(12))
+                void Add(JsonElement e)
                 {
                     var doc = FromText(Str(e, "syncedLyrics"), source);
                     if (!doc.Ok) doc = FromText(Str(e, "plainLyrics"), source);
                     doc.Instrumental = e.TryGetProperty("instrumental", out var flag) && flag.ValueKind == JsonValueKind.True;
                     result.Add(new LyricCandidate { Source = source, Title = Str(e, "trackName"), Artist = Str(e, "artistName"), Album = Str(e, "albumName"), Duration = Num(e, "duration"), Document = doc });
                 }
+                using (var json = await Get("https://lrclib.net/api/search?track_name=" + Esc(title) + (artist.Length > 0 ? "&artist_name=" + Esc(artist) : "") + (album.Length > 0 ? "&album_name=" + Esc(album) : ""), token))
+                    foreach (var e in json.RootElement.EnumerateArray().Take(12)) Add(e);
+                if (result.Count == 0 && (artist.Length > 0 || title.Length > 0))
+                {
+                    // 严格的 track_name+artist_name 常常 0 条；换全文检索 q= 再试一次。
+                    using var wide = await Get("https://lrclib.net/api/search?q=" + Esc(string.Join(" ", new[] { title, artist }.Where(x => !string.IsNullOrWhiteSpace(x)))), token);
+                    foreach (var e in wide.RootElement.EnumerateArray().Take(12)) Add(e);
+                }
             }
             else if (source == "netease")
             {
-                using var json = await Get("https://music.163.com/api/search/get?s=" + query + "&type=1&limit=10", token);
+                using var json = await Get("https://music.163.com/api/search/get?s=" + query + "&type=1&limit=30", token);
                 if (json.RootElement.TryGetProperty("code", out var code) && code.GetInt32() != 200)
                     throw new InvalidOperationException("网易云搜索接口返回错误 " + code.GetInt32());
                 if (json.RootElement.TryGetProperty("result", out var r) && r.TryGetProperty("songs", out var songs))
-                    foreach (var e in songs.EnumerateArray().Take(10))
+                    foreach (var e in songs.EnumerateArray().Take(30))
                         if (Identifier(e).Length > 0)
                             result.Add(new LyricCandidate { Source = source, RemoteId = Identifier(e), Title = Str(e, "name"),
                                 Artist = Artists(e, e.TryGetProperty("artists", out _) ? "artists" : "ar"),
@@ -433,30 +440,51 @@ namespace LyricBridge
             }
             else if (source == "qq")
             {
+                // smartbox 本身就带 songid / songmid / 歌名 / 歌手，足够建候选。
+                // 详情接口 GetTrackInfo 现在需要登录（返回 code -500003），只能当加分项，
+                // 不能因为它失败就把整源判死（旧逻辑会掉进 client_search_cp 的 500）。
                 try
                 {
                     using var box = await Get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?format=json&key=" + query, token);
-                    var ids = box.RootElement.GetProperty("data").GetProperty("song").GetProperty("itemlist").EnumerateArray()
-                        .Select(x => long.TryParse(Identifier(x), out long id) ? id : 0).Where(id => id > 0).Distinct().Take(10).ToArray();
-                    if (ids.Length > 0)
+                    var items = box.RootElement.GetProperty("data").GetProperty("song").GetProperty("itemlist").EnumerateArray().Take(10).ToArray();
+                    var ids = new List<long>();
+                    foreach (var x in items)
                     {
-                        var request = new { comm = new { ct = 24, cv = 4747474 }, req_0 = new {
-                            module = "music.trackInfo.UniformRuleCtrl", method = "GetTrackInfo", param = new { ids, types = new int[ids.Length] } } };
-                        using var detail = await Get("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=" + Esc(JsonSerializer.Serialize(request)),token);
-                        foreach (var e in detail.RootElement.GetProperty("req_0").GetProperty("data").GetProperty("tracks").EnumerateArray())
-                            if (ids.Contains((long)Num(e,"id")))
-                                result.Add(new LyricCandidate { Source = source, RemoteId = Str(e,"mid"), QqSongId = (long)Num(e,"id"),
-                                    Title = WebUtility.HtmlDecode(Str(e,"name")), Artist = WebUtility.HtmlDecode(Artists(e,"singer")),
-                                    Album = WebUtility.HtmlDecode(Str(Child(e,"album"),"name")), Duration = Num(e,"interval") });
+                        if (!long.TryParse(Identifier(x), out long id) || id <= 0 || ids.Contains(id)) continue;
+                        ids.Add(id);
+                        result.Add(new LyricCandidate { Source = source, RemoteId = Str(x, "mid"), QqSongId = id,
+                            Title = WebUtility.HtmlDecode(Str(x, "name")), Artist = WebUtility.HtmlDecode(Str(x, "singer")) });
                     }
+                    if (ids.Count > 0)
+                        try
+                        {
+                            var request = new { comm = new { ct = 24, cv = 4747474 }, req_0 = new {
+                                module = "music.trackInfo.UniformRuleCtrl", method = "GetTrackInfo", param = new { ids = ids.ToArray(), types = new int[ids.Count] } } };
+                            using var detail = await Get("https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=" + Esc(JsonSerializer.Serialize(request)), token);
+                            foreach (var e in detail.RootElement.GetProperty("req_0").GetProperty("data").GetProperty("tracks").EnumerateArray())
+                            {
+                                var target = result.FirstOrDefault(c => c.QqSongId == (long)Num(e, "id"));
+                                if (target == null) continue;
+                                if (Str(e, "mid").Length > 0) target.RemoteId = Str(e, "mid");
+                                if (Num(e, "interval") > 0) target.Duration = Num(e, "interval");
+                                string release = WebUtility.HtmlDecode(Str(Child(e, "album"), "name"));
+                                if (release.Length > 0) target.Album = release;
+                            }
+                        }
+                        catch (Exception) when (!token.IsCancellationRequested) { /* 详情缺时长/专辑只影响得分精度，不影响取词 */ }
                 }
                 catch (Exception) when (!token.IsCancellationRequested) { }
                 if (result.Count == 0)
                 {
-                    using var json = await Get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=10&w=" + query, token);
-                    foreach (var e in json.RootElement.GetProperty("data").GetProperty("song").GetProperty("list").EnumerateArray().Take(10))
-                        result.Add(new LyricCandidate { Source = source, RemoteId = Str(e, "songmid"), QqSongId = (long)Num(e, "songid"),
-                            Title = Str(e, "songname"), Artist = Artists(e, "singer"), Album = Str(e, "albumname"), Duration = Num(e, "interval") });
+                    // 旧搜索接口现在多数直接回 500，只作最后兜底，失败不再向上抛。
+                    try
+                    {
+                        using var json = await Get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&p=1&n=10&w=" + query, token);
+                        foreach (var e in json.RootElement.GetProperty("data").GetProperty("song").GetProperty("list").EnumerateArray().Take(10))
+                            result.Add(new LyricCandidate { Source = source, RemoteId = Str(e, "songmid"), QqSongId = (long)Num(e, "songid"),
+                                Title = Str(e, "songname"), Artist = Artists(e, "singer"), Album = Str(e, "albumname"), Duration = Num(e, "interval") });
+                    }
+                    catch (Exception) when (!token.IsCancellationRequested) { }
                 }
             }
             else if (source == "soda")
@@ -476,28 +504,54 @@ namespace LyricBridge
 
         internal static IEnumerable<LyricCandidate> ParseSodaSearch(JsonElement root)
         {
-            if (root.GetProperty("status_code").GetInt32() != 0) throw new InvalidDataException("汽水音乐搜索不可用");
-            foreach (var group in root.GetProperty("result_groups").EnumerateArray())
+            // 汽水接口现在只回 status_info，没有 status_code；旧代码在这里抛 KeyNotFoundException，
+            // 导致整个汽水源每首歌都是 “The given key was not present in the dictionary.”。
+            if (root.TryGetProperty("status_code", out var status) && status.ValueKind == JsonValueKind.Number && status.GetInt32() != 0)
+                throw new InvalidDataException("汽水音乐搜索不可用");
+            if (!root.TryGetProperty("result_groups", out var groups) || groups.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("汽水音乐搜索返回结构异常");
+            foreach (var group in groups.EnumerateArray())
             {
-                if (Child(group,"data").ValueKind != JsonValueKind.Array) continue;
-                foreach (var item in group.GetProperty("data").EnumerateArray())
+                var data = Child(group, "data");
+                if (data.ValueKind != JsonValueKind.Array) continue;
+                foreach (var item in data.EnumerateArray())
                 {
-                    var t = Child(Child(item,"entity"),"track");
-                    if (Identifier(t).Length == 0 || Str(t,"name").Length == 0) continue;
-                    yield return new LyricCandidate { Source = "soda", RemoteId = Identifier(t), Title = Str(t,"name"),
-                        Artist = Artists(t,"artists"), Album = Str(Child(t,"album"),"name"), Duration = Num(t,"duration") / 1000 };
+                    var t = Child(Child(item, "entity"), "track");
+                    if (t.ValueKind != JsonValueKind.Object || Identifier(t).Length == 0 || Str(t, "name").Length == 0) continue;
+                    yield return new LyricCandidate { Source = "soda", RemoteId = Identifier(t), Title = Str(t, "name"),
+                        Artist = Artists(t, "artists"), Album = Str(Child(t, "album"), "name"), Duration = Num(t, "duration") / 1000 };
                 }
             }
         }
 
+        // 汽水（抖音）给的是 krc 逐字歌词：[行起始毫秒,行时长]<字偏移,字时长,0>字...
+        // 折叠成行级 LRC，播放器仍能按行滚动；标准 LRC 原样返回。
+        internal static string SodaLyricText(string content)
+        {
+            if (string.IsNullOrWhiteSpace(content) || !Regex.IsMatch(content, @"^\s*\[\d+,\d+\]", RegexOptions.Multiline)) return content;
+            var lines = new StringBuilder();
+            foreach (var raw in content.Split('\n'))
+            {
+                var match = Regex.Match(raw.TrimEnd('\r'), @"^\[(\d+),(\d+)\](.*)$");
+                if (!match.Success || !long.TryParse(match.Groups[1].Value, out long start)) continue;
+                string text = Regex.Replace(match.Groups[3].Value, @"<[^<>]*>", "").Trim();
+                if (text.Length == 0) continue;
+                lines.Append('[').Append(TimeSpan.FromMilliseconds(start).ToString(@"mm\:ss\.ff", CultureInfo.InvariantCulture)).Append(']').Append(text).Append('\n');
+            }
+            return lines.ToString();
+        }
+
         internal static LyricDoc ParseSodaLyrics(JsonElement root, string id)
         {
-            var track = Child(root,"track");
-            if (Identifier(track).Length == 0) track = Child(Child(root,"seo_track"),"track");
-            if (root.GetProperty("status_code").GetInt32() != 0 || Identifier(track) != id) throw new InvalidDataException("汽水音乐未返回对应歌曲");
-            var lyric = Child(root,"lyric");
-            string translation = Str(Child(Child(lyric,"lang_translations"),"zh"),"content");
-            return FromText(Str(lyric,"content"),"soda",translation.Length > 0 ? translation : Str(Child(lyric,"translations"),"cn"));
+            if (root.TryGetProperty("status_code", out var status) && status.ValueKind == JsonValueKind.Number && status.GetInt32() != 0)
+                throw new InvalidDataException("汽水音乐未返回对应歌曲");
+            var track = Child(root, "track");
+            if (Identifier(track).Length == 0) track = Child(Child(root, "seo_track"), "track");
+            if (Identifier(track).Length == 0 || Identifier(track) != id) throw new InvalidDataException("汽水音乐未返回对应歌曲");
+            var lyric = Child(root, "lyric");
+            string translation = Str(Child(Child(lyric, "lang_translations"), "zh"), "content");
+            if (translation.Length == 0) translation = Str(Child(lyric, "translations"), "cn");
+            return FromText(SodaLyricText(Str(lyric, "content")), "soda", translation);
         }
 
         internal static LyricDoc ParseQqLyrics(JsonElement root, long songId)

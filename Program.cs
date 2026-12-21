@@ -73,7 +73,8 @@ namespace LyricBridge
             try
             {
                 var logPath = Path.Combine(DataDir, "run.log");
-                var fs = new FileStream(logPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                // 追加写：旧代码用 FileMode.Create，每次启动都把上一次的日志清空，出问题只剩一个 0 字节文件。
+                var fs = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
                 Console.SetOut(new DualWriter(Console.Out, new StreamWriter(fs) { AutoFlush = true }));
             }
             catch { }
